@@ -1,0 +1,189 @@
+name: Deploy vault
+
+# Deploys the newest upstream release tag to Cloudflare. It does not need this
+# fork to be synced. See deploy/README.md.
+
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+    inputs:
+      web_vault:
+        description: "Web vault (the next scheduled run turns it off again)"
+        type: choice
+        options: ["off", "on"]
+        default: "off"
+      tag:
+        description: "Upstream tag to deploy, e.g. v1.8.2 (empty = newest eligible)"
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: deploy-vault
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/shuaiplus/nodewarden
+  # Wait before deploying a new release, so a bad or compromised one can be pulled.
+  MIN_AGE_DAYS: "3"
+  WRANGLER_VERSION: "4.146.0"
+  WRANGLER_SEND_METRICS: "false"
+  CLOUDFLARE_ACCOUNT_ID: a2ca39bc7c134a412ee8267969768934
+
+jobs:
+  resolve:
+    if: github.repository == 'pencelheimer/nodewarden'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      sha: ${{ steps.pick.outputs.sha }}
+      web: ${{ steps.pick.outputs.web }}
+      needed: ${{ steps.pick.outputs.needed }}
+    steps:
+      - name: Read deployed version
+        id: current
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          set -euo pipefail
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || { echo "::error::Add the CLOUDFLARE_API_TOKEN repository secret first"; exit 1; }
+          message=$(curl -fsS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/nodewarden/deployments" |
+            jq -r '.result.deployments[0].annotations["workers/message"] // "" | split("\n")[0]')
+          echo "Deployed: ${message:-unknown}"
+          echo "message=$message" >> "$GITHUB_OUTPUT"
+
+      - name: Pick release
+        id: pick
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          WEB: ${{ inputs.web_vault || 'off' }}
+          EVENT: ${{ github.event_name }}
+          CURRENT: ${{ steps.current.outputs.message }}
+        run: |
+          set -euo pipefail
+          git clone -q --bare --filter=blob:none "$UPSTREAM" upstream.git
+          cd upstream.git
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            cutoff=$(date -d "-$MIN_AGE_DAYS days" +%s)
+            tag=$(git for-each-ref --sort=-v:refname --format='%(refname:short) %(creatordate:unix)' refs/tags |
+              awk -v c="$cutoff" '$1 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $2 <= c && !found { print $1; found = 1 }')
+            # Never downgrade a newer version that was deployed by hand.
+            have="${CURRENT%% *}"
+            if [[ "$have" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              tag=$(printf '%s\n%s\n' "$have" "$tag" | sort -V | tail -1)
+            fi
+          fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid tag '$tag'"; exit 1; }
+          sha=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+          want="$tag $sha web=$WEB"
+          needed=true
+          if [ "$EVENT" = schedule ] && [ "$CURRENT" = "$want" ]; then needed=false; fi
+          echo "Wanted: $want (deploy needed: $needed)"
+          { echo "tag=$tag"; echo "sha=$sha"; echo "web=$WEB"; echo "needed=$needed"; } >> "$GITHUB_OUTPUT"
+
+  # Runs upstream code, so it gets no secrets.
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.needed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      WEB: ${{ needs.resolve.outputs.web }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          path: fork
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: "22.23.4"
+      - name: Fetch release
+        run: |
+          git init -q upstream
+          git -C upstream fetch -q --depth 1 "$UPSTREAM" "$SHA"
+          git -C upstream checkout -q FETCH_HEAD
+      - name: Build
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx tsc --noEmit
+          if [ "$WEB" = on ]; then npm run build; fi
+          python3 ../fork/deploy/make-config.py wrangler.kv.toml wrangler.vault.json src/index.ts "$WEB"
+          npx wrangler deploy --dry-run -c wrangler.vault.json --outdir ../out/worker
+          cp wrangler.kv.toml ../out/
+          if [ "$WEB" = on ]; then cp -r dist ../out/dist; fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bundle
+          path: out
+          retention-days: 7
+          if-no-files-found: error
+
+  deploy:
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      SHA: ${{ needs.resolve.outputs.sha }}
+      WEB: ${{ needs.resolve.outputs.web }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: "22.23.4"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bundle
+          path: out
+      - name: Prepare config
+        run: python3 deploy/make-config.py out/wrangler.kv.toml out/wrangler.json worker/index.js "$WEB" --prebuilt
+      - name: Record database restore point
+        run: |
+          set -euo pipefail
+          echo "Before $TAG, database restore point (kept 7 days on the free plan):" >> "$GITHUB_STEP_SUMMARY"
+          npx --yes "wrangler@$WRANGLER_VERSION" d1 time-travel info nodewarden-db -c out/wrangler.json --json |
+            jq -r '"`" + .bookmark + "`"' >> "$GITHUB_STEP_SUMMARY"
+      - name: Deploy
+        run: npx --yes "wrangler@$WRANGLER_VERSION" deploy -c out/wrangler.json --message "$TAG $SHA web=$WEB"
+      - name: Smoke test
+        run: |
+          # Cloudflare Access or bot protection may answer first (302/403); only a 5xx means the Worker is broken.
+          for attempt in 1 2 3 4 5; do
+            sleep 10
+            code=$(curl -s -o /dev/null -w '%{http_code}' https://vault.pencel.dev/api/config || true)
+            echo "attempt $attempt: HTTP $code"
+            case "$code" in
+              200) exit 0 ;;
+              302 | 403) echo "::warning::Edge protection answered with $code, so the Worker itself was not checked"; exit 0 ;;
+            esac
+          done
+          echo "::error::Vault is unhealthy after deploying $TAG. Roll back in Cloudflare: Workers > nodewarden > Deployments."
+          exit 1
+
+  # GitHub disables scheduled workflows after 60 days without repository activity.
+  keepalive:
+    if: github.event_name == 'schedule' && github.repository == 'pencelheimer/nodewarden'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/deploy-vault.yml/enable"
+        env:
+          GH_TOKEN: ${{ github.token }}
