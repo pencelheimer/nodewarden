@@ -2,8 +2,12 @@
 
 `.github/workflows/deploy-vault.yml` runs daily and deploys the newest upstream
 release tag that is at least 3 days old. It builds straight from upstream, so
-this fork does not have to be synced. `make-config.py` derives the Wrangler
+deploys do not depend on this fork being synced. `make-config.py` derives the Wrangler
 config from upstream's `wrangler.kv.toml`.
+
+The same workflow merges upstream's `main` into this fork. If upstream changed a
+workflow file or there is a conflict, it shows a warning instead: review the
+change, then use **Sync fork** on GitHub.
 
 ## One-time setup
 
