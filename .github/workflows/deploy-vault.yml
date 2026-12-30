@@ -1,7 +1,7 @@
 name: Deploy vault
 
-# Deploys the newest upstream release tag to Cloudflare. It does not need this
-# fork to be synced. See deploy/README.md.
+# Deploys the newest upstream release tag to Cloudflare, and keeps this fork's
+# main branch in sync. Deploys do not depend on the sync. See deploy/README.md.
 
 on:
   schedule:
@@ -81,7 +81,7 @@ jobs:
           fi
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid tag '$tag'"; exit 1; }
           sha=$(git rev-parse --verify "refs/tags/$tag^{commit}")
-          want="$tag $sha web=$WEB"
+          want="$tag web=$WEB ${sha:0:12}"  # Cloudflare truncates long messages
           needed=true
           if [ "$EVENT" = schedule ] && [ "$CURRENT" = "$want" ]; then needed=false; fi
           echo "Wanted: $want (deploy needed: $needed)"
@@ -136,14 +136,17 @@ jobs:
     permissions:
       contents: read
     env:
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       TAG: ${{ needs.resolve.outputs.tag }}
       SHA: ${{ needs.resolve.outputs.sha }}
       WEB: ${{ needs.resolve.outputs.web }}
     steps:
+      # Only this script: synced upstream files (.npmrc, modules) must not affect
+      # the steps that use the Cloudflare token.
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
         with:
           persist-credentials: false
+          sparse-checkout: /deploy/make-config.py
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
         with:
           node-version: "22.23.4"
@@ -152,15 +155,19 @@ jobs:
           name: bundle
           path: out
       - name: Prepare config
-        run: python3 deploy/make-config.py out/wrangler.kv.toml out/wrangler.json worker/index.js "$WEB" --prebuilt
+        run: python3 -I deploy/make-config.py out/wrangler.kv.toml out/wrangler.json worker/index.js "$WEB" --prebuilt
       - name: Record database restore point
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
           set -euo pipefail
           echo "Before $TAG, database restore point (kept 7 days on the free plan):" >> "$GITHUB_STEP_SUMMARY"
           npx --yes "wrangler@$WRANGLER_VERSION" d1 time-travel info nodewarden-db -c out/wrangler.json --json |
             jq -r '"`" + .bookmark + "`"' >> "$GITHUB_STEP_SUMMARY"
       - name: Deploy
-        run: npx --yes "wrangler@$WRANGLER_VERSION" deploy -c out/wrangler.json --message "$TAG $SHA web=$WEB"
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: npx --yes "wrangler@$WRANGLER_VERSION" deploy -c out/wrangler.json --message "$TAG web=$WEB ${SHA:0:12}"
       - name: Smoke test
         run: |
           # Cloudflare Access or bot protection may answer first (302/403); only a 5xx means the Worker is broken.
@@ -175,6 +182,24 @@ jobs:
           done
           echo "::error::Vault is unhealthy after deploying $TAG. Roll back in Cloudflare: Workers > nodewarden > Deployments."
           exit 1
+
+  # GitHub does not let this token change workflow files, so upstream workflow
+  # changes need a manual "Sync fork". That also keeps upstream from altering
+  # the workflow that holds the Cloudflare token.
+  sync-fork:
+    if: github.repository == 'pencelheimer/nodewarden'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Merge upstream into main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch=main --jq .message; then
+            echo "::warning::Automatic sync failed (conflict or upstream workflow change). Review it and use 'Sync fork' on GitHub. Vault updates are not affected."
+          fi
 
   # GitHub disables scheduled workflows after 60 days without repository activity.
   keepalive:
