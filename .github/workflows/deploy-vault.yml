@@ -81,7 +81,7 @@ jobs:
           fi
           [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Invalid tag '$tag'"; exit 1; }
           sha=$(git rev-parse --verify "refs/tags/$tag^{commit}")
-          want="$tag $sha web=$WEB"
+          want="$tag web=$WEB ${sha:0:12}"  # Cloudflare truncates long messages
           needed=true
           if [ "$EVENT" = schedule ] && [ "$CURRENT" = "$want" ]; then needed=false; fi
           echo "Wanted: $want (deploy needed: $needed)"
@@ -167,7 +167,7 @@ jobs:
       - name: Deploy
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: npx --yes "wrangler@$WRANGLER_VERSION" deploy -c out/wrangler.json --message "$TAG $SHA web=$WEB"
+        run: npx --yes "wrangler@$WRANGLER_VERSION" deploy -c out/wrangler.json --message "$TAG web=$WEB ${SHA:0:12}"
       - name: Smoke test
         run: |
           # Cloudflare Access or bot protection may answer first (302/403); only a 5xx means the Worker is broken.
